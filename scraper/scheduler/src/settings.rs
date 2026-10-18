@@ -43,6 +43,10 @@ fn default_log_level() -> String {
 pub struct SourceSettings {
     pub schedule_cron: String,
     pub rate_limit_per_sec: f64,
+    /// Source-specific query knobs (e.g. hh's `text`/`area`/`professional_role`);
+    /// kept generic here since each source needs different ones.
+    #[serde(default)]
+    pub params: HashMap<String, String>,
 }
 
 impl Settings {

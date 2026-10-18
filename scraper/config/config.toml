@@ -16,6 +16,9 @@ dir = "buffer"
 schedule_cron = "0 0 */6 * * *"
 rate_limit_per_sec = 5.0
 
+[sources.hh.params]
+text = "Rust"
+
 [sources.habr]
 schedule_cron = "0 0 */12 * * *"
 rate_limit_per_sec = 2.0

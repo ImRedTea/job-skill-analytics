@@ -3,9 +3,11 @@ mod settings;
 
 use std::sync::Arc;
 
+use scraper_core::Sink;
 use settings::Settings;
+use source_hh::{HhSource, HhSourceConfig};
 use storage::{BufferedSink, MongoSink, MongoStore};
-use tracing::{info, info_span, Instrument};
+use tracing::{error, info, info_span, Instrument};
 use uuid::Uuid;
 
 #[tokio::main]
@@ -30,6 +32,23 @@ async fn main() -> anyhow::Result<()> {
         ));
         let _retry_loop = Arc::clone(&sink).spawn_retry_loop();
 
+        if let Some(hh_settings) = settings.sources.get("hh") {
+            let config = HhSourceConfig {
+                text: hh_settings.params.get("text").cloned(),
+                area: hh_settings.params.get("area").cloned(),
+                professional_role: hh_settings.params.get("professional_role").cloned(),
+                rate_limit_per_sec: hh_settings.rate_limit_per_sec,
+                ..HhSourceConfig::default()
+            };
+            match HhSource::new(config) {
+                Ok(source) => match run_source_to_completion(source, sink.as_ref()).await {
+                    Ok(stored) => info!(stored, "hh.ru fetch complete"),
+                    Err(err) => error!(error = ?err, "hh.ru fetch failed"),
+                },
+                Err(err) => error!(error = ?err, "failed to build hh.ru source"),
+            }
+        }
+
         wait_for_shutdown().await;
         info!("shutdown signal received, exiting");
 
@@ -37,6 +56,27 @@ async fn main() -> anyhow::Result<()> {
     }
     .instrument(span)
     .await
+}
+
+/// Runs a `Source` until it reports no more pages, storing everything via
+/// `sink`. A one-shot driver for now; Stage 5's cron scheduler will call this
+/// per source on its own schedule instead of only once at startup.
+async fn run_source_to_completion(
+    mut source: impl scraper_core::Source,
+    sink: &impl Sink,
+) -> anyhow::Result<usize> {
+    let mut total = 0usize;
+    loop {
+        let batch = source.fetch_next().await?;
+        if batch.is_empty() {
+            break;
+        }
+        for vacancy in batch {
+            sink.store(vacancy).await?;
+            total += 1;
+        }
+    }
+    Ok(total)
 }
 
 async fn wait_for_shutdown() {
