@@ -1,8 +1,10 @@
 mod logging;
 mod settings;
 
+use std::sync::Arc;
+
 use settings::Settings;
-use storage::MongoStore;
+use storage::{BufferedSink, MongoSink, MongoStore};
 use tracing::{info, info_span, Instrument};
 use uuid::Uuid;
 
@@ -20,6 +22,13 @@ async fn main() -> anyhow::Result<()> {
         let store = MongoStore::connect(&settings.mongo).await?;
         store.ping().await?;
         info!(database = %settings.mongo.database, "connected to MongoDB");
+
+        let sink = Arc::new(BufferedSink::new(
+            MongoSink::new(store, "vacancies"),
+            settings.buffer.pending_path(),
+            settings.buffer.dead_letter_path(),
+        ));
+        let _retry_loop = Arc::clone(&sink).spawn_retry_loop();
 
         wait_for_shutdown().await;
         info!("shutdown signal received, exiting");

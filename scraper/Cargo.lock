@@ -1944,9 +1944,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "chrono",
  "mongodb",
+ "rand 0.9.5",
  "scraper-core",
  "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]

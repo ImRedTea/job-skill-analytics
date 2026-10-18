@@ -9,6 +9,9 @@ tls_cert_key_file = "certs/client.pem"
 dir = "logs"
 level = "info"
 
+[buffer]
+dir = "buffer"
+
 [sources.hh]
 schedule_cron = "0 0 */6 * * *"
 rate_limit_per_sec = 5.0

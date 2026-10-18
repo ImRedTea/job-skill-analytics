@@ -11,4 +11,9 @@ async-trait.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 tracing.workspace = true
+serde_json.workspace = true
 mongodb = { version = "3", features = ["openssl-tls"] }
+rand = "0.9"
+
+[dev-dependencies]
+chrono.workspace = true

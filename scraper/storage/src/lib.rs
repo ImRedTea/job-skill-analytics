@@ -1,6 +1,8 @@
+mod buffered_sink;
 mod config;
 mod sink;
 
+pub use buffered_sink::BufferedSink;
 pub use config::MongoConfig;
 pub use sink::MongoSink;
 
