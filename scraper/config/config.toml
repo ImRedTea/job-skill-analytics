@@ -1,0 +1,18 @@
+[mongo]
+uri = "mongodb://mongo.teared.ru:27017/?tls=true"
+database = "job_skill_analytics"
+# Real paths go in config.local.toml (gitignored) — this file is the committed template.
+tls_ca_file = "certs/ca.pem"
+tls_cert_key_file = "certs/client.pem"
+
+[log]
+dir = "logs"
+level = "info"
+
+[sources.hh]
+schedule_cron = "0 0 */6 * * *"
+rate_limit_per_sec = 5.0
+
+[sources.habr]
+schedule_cron = "0 0 */12 * * *"
+rate_limit_per_sec = 2.0
