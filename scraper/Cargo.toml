@@ -5,6 +5,7 @@ members = [
     "storage",
     "scheduler",
     "sources/hh",
+    "sources/trudvsem",
 ]
 
 [workspace.package]
@@ -27,3 +28,4 @@ chrono = { version = "0.4", features = ["serde"] }
 scraper-core = { path = "core" }
 storage = { path = "storage" }
 source-hh = { path = "sources/hh" }
+source-trudvsem = { path = "sources/trudvsem" }

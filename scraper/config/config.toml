@@ -12,13 +12,25 @@ level = "info"
 [buffer]
 dir = "buffer"
 
-[sources.hh]
-schedule_cron = "0 0 */6 * * *"
-rate_limit_per_sec = 5.0
-
-[sources.hh.params]
-text = "Rust"
+# HH.ru: deferred. Uncomment these sections to resume collection.
+# [sources.hh]
+# schedule_cron = "0 0 */6 * * *"
+# rate_limit_per_sec = 5.0
+#
+# [sources.hh.params]
+# text = "Rust"
 
 [sources.habr]
 schedule_cron = "0 0 */12 * * *"
 rate_limit_per_sec = 2.0
+
+[sources.trudvsem]
+# Reserved for Stage 5; currently runs once at startup.
+schedule_cron = "0 0 */12 * * *"
+# Conservative local setting, not an advertised API quota.
+rate_limit_per_sec = 1.0
+
+[sources.trudvsem.params]
+text = "Rust"
+limit = "100"
+# region = "7700000000000"

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use scraper_core::Sink;
 use settings::Settings;
 use source_hh::{HhSource, HhSourceConfig};
+use source_trudvsem::{TrudvsemSource, TrudvsemSourceConfig};
 use storage::{BufferedSink, MongoSink, MongoStore};
 use tracing::{error, info, info_span, Instrument};
 use uuid::Uuid;
@@ -31,6 +32,25 @@ async fn main() -> anyhow::Result<()> {
             settings.buffer.dead_letter_path(),
         ));
         let _retry_loop = Arc::clone(&sink).spawn_retry_loop();
+
+        if let Some(source_settings) = settings.sources.get("trudvsem") {
+            let config = TrudvsemSourceConfig {
+                text: source_settings.params.get("text").cloned(),
+                region: source_settings.params.get("region").cloned(),
+                limit: source_settings
+                    .params
+                    .get("limit")
+                    .map(|v| v.parse())
+                    .transpose()?
+                    .unwrap_or(100),
+                rate_limit_per_sec: source_settings.rate_limit_per_sec,
+            };
+            let source = TrudvsemSource::new(config)?;
+            match run_source_to_completion(source, sink.as_ref()).await {
+                Ok(stored) => info!(source = "trudvsem", stored, "Работа России fetch complete"),
+                Err(err) => error!(source = "trudvsem", error = ?err, "Работа России fetch failed"),
+            }
+        }
 
         if let Some(hh_settings) = settings.sources.get("hh") {
             let config = HhSourceConfig {

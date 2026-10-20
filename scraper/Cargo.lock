@@ -2055,6 +2055,7 @@ dependencies = [
  "scraper-core",
  "serde",
  "source-hh",
+ "source-trudvsem",
  "storage",
  "tokio",
  "tracing",
@@ -2295,6 +2296,22 @@ dependencies = [
 
 [[package]]
 name = "source-hh"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "reqwest",
+ "scraper-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "wiremock",
+]
+
+[[package]]
+name = "source-trudvsem"
 version = "0.1.0"
 dependencies = [
  "anyhow",
