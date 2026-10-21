@@ -36,6 +36,7 @@ schedule_cron = "0 0 */12 * * *"
 rate_limit_per_sec = 1.0
 
 [sources.trudvsem.params]
+timeout_secs = "90"
 text = "Rust"
 limit = "100"
 # region = "7700000000000"
