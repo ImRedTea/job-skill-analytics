@@ -3,8 +3,10 @@ mod settings;
 
 use std::sync::Arc;
 
+use anyhow::Context;
 use scraper_core::Sink;
 use settings::Settings;
+use source_habr::{HabrSource, HabrSourceConfig};
 use source_hh::{HhSource, HhSourceConfig};
 use source_trudvsem::{TrudvsemSource, TrudvsemSourceConfig};
 use storage::{BufferedSink, MongoSink, MongoStore};
@@ -66,6 +68,28 @@ async fn main() -> anyhow::Result<()> {
                     Err(err) => error!(error = ?err, "hh.ru fetch failed"),
                 },
                 Err(err) => error!(error = ?err, "failed to build hh.ru source"),
+            }
+        }
+
+        if let Some(source_settings) = settings.sources.get("habr") {
+            let result = async {
+                let config = HabrSourceConfig {
+                    text: source_settings.params.get("text").cloned(),
+                    max_pages: source_settings
+                        .params
+                        .get("max_pages")
+                        .map(|value| value.parse())
+                        .transpose()
+                        .context("habr max_pages must be a positive integer")?,
+                    rate_limit_per_sec: source_settings.rate_limit_per_sec,
+                };
+                let source = HabrSource::new(config)?;
+                run_source_to_completion(source, sink.as_ref()).await
+            }
+            .await;
+            match result {
+                Ok(stored) => info!(source = "habr", stored, "Habr Career fetch complete"),
+                Err(err) => error!(source = "habr", error = ?err, "Habr Career fetch failed"),
             }
         }
 

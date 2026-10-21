@@ -5,6 +5,7 @@ members = [
     "storage",
     "scheduler",
     "sources/hh",
+    "sources/habr",
     "sources/trudvsem",
 ]
 
@@ -28,4 +29,5 @@ chrono = { version = "0.4", features = ["serde"] }
 scraper-core = { path = "core" }
 storage = { path = "storage" }
 source-hh = { path = "sources/hh" }
+source-habr = { path = "sources/habr" }
 source-trudvsem = { path = "sources/trudvsem" }

@@ -21,8 +21,13 @@ dir = "buffer"
 # text = "Rust"
 
 [sources.habr]
+# Reserved for Stage 5; currently runs once at startup.
 schedule_cron = "0 0 */12 * * *"
-rate_limit_per_sec = 2.0
+rate_limit_per_sec = 1.0
+
+[sources.habr.params]
+text = "Rust"
+max_pages = "3"
 
 [sources.trudvsem]
 # Reserved for Stage 5; currently runs once at startup.
