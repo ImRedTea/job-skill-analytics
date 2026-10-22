@@ -1,0 +1,16 @@
+target/
+
+certs/
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+.env
+.env.*
+config/config.local.toml
+
+buffer/
+logs/
+*.jsonl
+*.log
