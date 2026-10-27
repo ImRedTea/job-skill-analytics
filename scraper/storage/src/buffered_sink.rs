@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use scraper_core::{ClassifiedError, ClassifyingStore, RawVacancy, Sink};
+use serde::Serialize;
 use tokio::fs;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
@@ -83,19 +84,29 @@ impl<S: ClassifyingStore> BufferedSink<S> {
     async fn drain_once(&self) -> anyhow::Result<usize> {
         let _guard = self.io_lock.lock().await;
 
-        let contents = match fs::read_to_string(&self.buffer_path).await {
+        let contents = match fs::read(&self.buffer_path).await {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(e) => return Err(e.into()),
         };
 
-        let lines: Vec<&str> = contents.lines().filter(|l| !l.trim().is_empty()).collect();
+        let lines: Vec<&[u8]> = records(&contents).collect();
         if lines.is_empty() {
             return Ok(0);
         }
 
         for (idx, line) in lines.iter().enumerate() {
-            let vacancy: RawVacancy = serde_json::from_str(line)?;
+            let vacancy: RawVacancy = match serde_json::from_slice(line) {
+                Ok(vacancy) => vacancy,
+                Err(err) => {
+                    warn!(error = %err, "unreadable buffered record, sending to dead-letter log");
+                    let record = serde_json::json!({
+                        "unreadable_record": String::from_utf8_lossy(line),
+                    });
+                    Self::append_jsonl(&self.dead_letter_path, &record).await?;
+                    continue;
+                }
+            };
 
             match self.inner.store(vacancy.clone()).await {
                 Ok(()) => {}
@@ -122,34 +133,45 @@ impl<S: ClassifyingStore> BufferedSink<S> {
         Ok(lines.len())
     }
 
-    async fn rewrite_buffer(path: &Path, remaining: &[&str]) -> anyhow::Result<()> {
-        let mut content = remaining.join("\n");
-        if !content.is_empty() {
-            content.push('\n');
-        }
-        fs::write(path, content).await?;
+    async fn rewrite_buffer(path: &Path, remaining: &[&[u8]]) -> anyhow::Result<()> {
+        let mut content = remaining.join(&b'\n');
+        content.push(b'\n');
+        let temporary = path.with_extension("jsonl.tmp");
+        let mut file = fs::File::create(&temporary).await?;
+        file.write_all(&content).await?;
+        file.sync_all().await?;
+        drop(file);
+        fs::rename(&temporary, path).await?;
         Ok(())
     }
 
-    async fn append_jsonl(path: &Path, vacancy: &RawVacancy) -> anyhow::Result<()> {
+    async fn append_jsonl(path: &Path, record: &impl Serialize) -> anyhow::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).await?;
         }
-        let mut line = serde_json::to_string(vacancy)?;
-        line.push('\n');
+        let mut line = serde_json::to_vec(record)?;
+        line.push(b'\n');
         let mut file = fs::OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(path)
             .await?;
-        file.write_all(line.as_bytes()).await?;
+        if file.seek(std::io::SeekFrom::End(0)).await? > 0 {
+            file.seek(std::io::SeekFrom::End(-1)).await?;
+            if file.read_u8().await? != b'\n' {
+                line.insert(0, b'\n');
+            }
+        }
+        file.write_all(&line).await?;
+        file.flush().await?;
         Ok(())
     }
 
     async fn buffer_line_count(path: &Path) -> usize {
-        fs::read_to_string(path)
+        fs::read(path)
             .await
-            .map(|c| c.lines().filter(|l| !l.trim().is_empty()).count())
+            .map(|contents| records(&contents).count())
             .unwrap_or(0)
     }
 }
@@ -172,6 +194,13 @@ impl<S: ClassifyingStore> Sink for BufferedSink<S> {
             }
         }
     }
+}
+
+fn records(contents: &[u8]) -> impl Iterator<Item = &[u8]> {
+    contents
+        .split(|byte| *byte == b'\n')
+        .map(<[u8]>::trim_ascii)
+        .filter(|line| !line.is_empty())
 }
 
 fn jittered(base: Duration) -> Duration {
