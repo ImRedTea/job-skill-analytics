@@ -1,4 +1,11 @@
 mod page;
+mod rss;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Html,
+    Rss,
+}
 
 use std::collections::HashSet;
 use std::time::{Duration, SystemTime};
@@ -31,6 +38,7 @@ impl Default for HabrSourceConfig {
 }
 
 pub struct HabrSource {
+    mode: Mode,
     client: reqwest::Client,
     base_url: Url,
     config: HabrSourceConfig,
@@ -65,6 +73,7 @@ impl HabrSource {
             .timeout(Duration::from_secs(30))
             .build()?;
         Ok(Self {
+            mode: Mode::Html,
             client,
             base_url,
             config,
@@ -74,7 +83,7 @@ impl HabrSource {
         })
     }
 
-    async fn fetch_html(&mut self, url: &Url) -> Result<Option<String>, SourceError> {
+    async fn fetch_text(&mut self, url: &Url) -> Result<Option<String>, SourceError> {
         let interval = Duration::from_secs_f64(1.0 / self.config.rate_limit_per_sec);
         for attempt in 0..=MAX_RETRIES {
             if let Some(last) = self.last_request {
@@ -82,7 +91,22 @@ impl HabrSource {
             }
             self.last_request = Some(Instant::now());
 
-            let (error, retry_after) = match self.client.get(url.clone()).send().await {
+            let request = self.client.get(url.clone());
+            let request = match self.mode {
+                Mode::Html => request,
+                Mode::Rss => request.timeout(Duration::from_secs(60)),
+            };
+            let started = Instant::now();
+            let response = request.send().await;
+            tracing::info!(
+                source = self.name(),
+                path = url.path(),
+                attempt = attempt + 1,
+                response_ms = started.elapsed().as_millis() as u64,
+                http_status = response.as_ref().ok().map(|r| r.status().as_u16()),
+                "Habr response headers"
+            );
+            let (error, retry_after) = match response {
                 Ok(response) => {
                     let status = response.status();
                     match status {
@@ -92,8 +116,10 @@ impl HabrSource {
                             Err(err) => (err.into(), None),
                         },
                         status
-                            if status == StatusCode::TOO_MANY_REQUESTS
-                                || status.is_server_error() =>
+                            if matches!(
+                                status,
+                                StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
+                            ) || status.is_server_error() =>
                         {
                             (
                                 anyhow!("habr {} returned HTTP {status}", url.path()),
@@ -119,7 +145,7 @@ impl HabrSource {
                 return Err(SourceError::Transient(error));
             }
             let delay = retry_after.unwrap_or_else(|| Duration::from_secs(1 << attempt));
-            tracing::warn!(source = "habr", path = url.path(), delay_secs = delay.as_secs(), error = %error, "retrying page");
+            tracing::warn!(source = self.name(), path = url.path(), delay_secs = delay.as_secs(), error = %error, "retrying page");
             tokio::time::sleep(delay).await;
         }
         unreachable!()
@@ -138,10 +164,16 @@ fn retry_after_delay(value: &str) -> Option<Duration> {
 #[async_trait]
 impl Source for HabrSource {
     fn name(&self) -> &'static str {
-        "habr"
+        match self.mode {
+            Mode::Html => "habr",
+            Mode::Rss => "habr_rss",
+        }
     }
 
     async fn fetch_next(&mut self) -> Result<Vec<RawVacancy>, SourceError> {
+        if self.mode == Mode::Rss {
+            return self.fetch_rss().await;
+        }
         while let Some(number) = self.next_page {
             let mut list_url = self
                 .base_url
@@ -153,7 +185,7 @@ impl Source for HabrSource {
             if let Some(text) = &self.config.text {
                 list_url.query_pairs_mut().append_pair("q", text);
             }
-            let html = self.fetch_html(&list_url).await?.ok_or_else(|| {
+            let html = self.fetch_text(&list_url).await?.ok_or_else(|| {
                 SourceError::Permanent(anyhow!("habr vacancy list page {number} was not found"))
             })?;
             let list = page::parse_listing(&html, number).map_err(SourceError::Permanent)?;
@@ -169,7 +201,7 @@ impl Source for HabrSource {
                     .base_url
                     .join(&format!("/vacancies/{}", item.id))
                     .map_err(|err| SourceError::Permanent(err.into()))?;
-                let Some(html) = self.fetch_html(&detail_url).await? else {
+                let Some(html) = self.fetch_text(&detail_url).await? else {
                     continue;
                 };
                 let Some(payload) =

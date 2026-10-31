@@ -43,24 +43,33 @@ impl<S: ClassifyingStore> BufferedSink<S> {
     where
         S: 'static,
     {
-        tokio::spawn(async move { self.retry_loop().await })
+        tokio::spawn(self.retry_until(std::future::pending::<()>()))
     }
 
-    async fn retry_loop(self: Arc<Self>) {
+    /// Stop between drain attempts, never in the middle of rewriting the buffer.
+    pub async fn retry_until(self: Arc<Self>, stop: impl std::future::Future) {
+        tokio::pin!(stop);
         let mut backoff = BASE_BACKOFF;
+        let mut delay = Duration::ZERO;
         loop {
+            tokio::select! {
+                biased;
+                _ = &mut stop => return,
+                _ = tokio::time::sleep(delay) => {}
+            }
             match self.drain_once().await {
                 Ok(0) => {
                     backoff = BASE_BACKOFF;
-                    tokio::time::sleep(IDLE_POLL_INTERVAL).await;
+                    delay = IDLE_POLL_INTERVAL;
                 }
                 Ok(processed) => {
+                    delay = Duration::ZERO;
                     info!(processed, "drained buffer (stored or dead-lettered)");
                     backoff = BASE_BACKOFF;
                 }
                 Err(err) => {
                     warn!(error = ?err, delay_secs = backoff.as_secs(), "buffer drain attempt failed, backing off");
-                    tokio::time::sleep(jittered(backoff)).await;
+                    delay = jittered(backoff);
                     backoff = (backoff * 2).min(MAX_BACKOFF);
                 }
             }

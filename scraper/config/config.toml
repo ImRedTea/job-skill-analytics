@@ -20,17 +20,17 @@ dir = "buffer"
 # [sources.hh.params]
 # text = "Rust"
 
-[sources.habr]
-# Reserved for Stage 5; currently runs once at startup.
-schedule_cron = "0 0 */12 * * *"
-rate_limit_per_sec = 1.0
-
-[sources.habr.params]
-text = "Rust"
-max_pages = "3"
+# Enable in config.local.toml for permitted use (see sources/habr/README.md).
+# [sources.habr]
+# schedule_cron = "0 30 */12 * * *"
+# rate_limit_per_sec = 0.5
+# [sources.habr.params]
+# mode = "html" # or "rss" for summaries without detail requests
+# text = "Rust"
+# max_pages = "2"
 
 [sources.trudvsem]
-# Reserved for Stage 5; currently runs once at startup.
+# UTC, seconds first. Wait for 00:00 or 12:00 UTC, no fetch on startup.
 schedule_cron = "0 0 */12 * * *"
 # Conservative local setting, not an advertised API quota.
 rate_limit_per_sec = 1.0

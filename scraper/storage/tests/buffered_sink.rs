@@ -175,3 +175,34 @@ async fn permanent_failures_skip_the_buffer_and_go_to_dead_letter() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[tokio::test]
+async fn stopping_retry_worker_finishes_current_drain() {
+    let dir = scratch_dir("stop");
+    let pending = dir.join("pending.jsonl");
+    let store = FlakyStore::new(Arc::new(AtomicBool::new(true)));
+    let stored = store.stored.clone();
+    let sink = Arc::new(BufferedSink::new(
+        store,
+        pending.clone(),
+        dir.join("dead.jsonl"),
+    ));
+    let entry = serde_json::to_string(&test_vacancy("1")).unwrap();
+    std::fs::write(&pending, format!("{entry}\n")).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let worker = tokio::spawn(sink.retry_until(rx));
+    assert!(
+        wait_until(
+            || !stored.lock().unwrap().is_empty(),
+            Duration::from_secs(2)
+        )
+        .await
+    );
+    tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!pending.exists());
+    std::fs::remove_dir(dir).unwrap();
+}

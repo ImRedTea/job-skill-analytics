@@ -1,135 +1,209 @@
 mod logging;
 mod settings;
+mod sources;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::Context;
-use scraper_core::Sink;
+use scraper_core::{Sink, Source};
 use settings::Settings;
-use source_habr::{HabrSource, HabrSourceConfig};
-use source_hh::{HhSource, HhSourceConfig};
-use source_trudvsem::{TrudvsemSource, TrudvsemSourceConfig};
 use storage::{BufferedSink, MongoSink, MongoStore};
-use tracing::{error, info, info_span, Instrument};
+use tokio::{
+    sync::{watch, Semaphore},
+    task::JoinSet,
+    time::{interval, Instant, MissedTickBehavior},
+};
+use tokio_cron_scheduler::{Job, JobScheduler};
+use tracing::{error, info, info_span, warn, Instrument};
 use uuid::Uuid;
+
+type Factory = dyn Fn() -> anyhow::Result<Box<dyn Source>> + Send + Sync;
+
+struct Task {
+    name: String,
+    factory: Box<Factory>,
+    slot: Semaphore,
+}
+
+impl Task {
+    async fn run(&self, sink: &dyn Sink, mut stop: watch::Receiver<bool>) -> anyhow::Result<()> {
+        let Ok(_guard) = self.slot.try_acquire() else {
+            warn!(source = %self.name, "previous run still active, skipping tick");
+            return Ok(());
+        };
+        if *stop.borrow() {
+            return Ok(());
+        }
+
+        async {
+            let started = Instant::now();
+            let mut processed = 0usize;
+            info!("collection started");
+            let result: anyhow::Result<()> = async {
+                let mut source = (self.factory)()?;
+                loop {
+                    // Cancel network waits on shutdown, but finish storing a fetched batch.
+                    let batch = tokio::select! {
+                        biased;
+                        _ = stop.changed() => break,
+                        result = source.fetch_next() => result?,
+                    };
+                    if batch.is_empty() {
+                        break;
+                    }
+                    for vacancy in batch {
+                        sink.store(vacancy).await?;
+                        processed += 1;
+                    }
+                }
+                Ok(())
+            }
+            .await;
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            match &result {
+                Ok(()) => info!(
+                    processed,
+                    elapsed_ms,
+                    stopping = *stop.borrow(),
+                    "collection finished"
+                ),
+                Err(err) => error!(processed, elapsed_ms, error = ?err, "collection failed"),
+            }
+            result
+        }
+        .instrument(info_span!("run", source = %self.name, run_id = %Uuid::new_v4()))
+        .await
+    }
+
+    fn job(
+        self: &Arc<Self>,
+        cron: &str,
+        sink: Arc<dyn Sink>,
+        stop: watch::Receiver<bool>,
+    ) -> anyhow::Result<Job> {
+        let task = self.clone();
+        let mut job = Job::new_async(cron, move |_, _| {
+            let (task, sink, stop) = (task.clone(), sink.clone(), stop.clone());
+            Box::pin(async move {
+                let _ = task.run(sink.as_ref(), stop).await;
+            })
+        })
+        .with_context(|| format!("invalid schedule_cron for {}: {cron}", self.name))?;
+        anyhow::ensure!(
+            job.job_data()?.next_tick > 0,
+            "schedule for {} has no future runs",
+            self.name
+        );
+        Ok(job)
+    }
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let once = args == ["--once"];
+    anyhow::ensure!(args.is_empty() || once, "usage: scheduler [--once]");
     let settings = Settings::load()?;
     let _log_guard = logging::init(&settings.log)?;
-
-    let run_id = Uuid::new_v4();
-    let span = info_span!("run", run_id = %run_id);
-
-    async {
-        info!("starting up");
-
-        let store = MongoStore::connect(&settings.mongo).await?;
-        store.ping().await?;
-        info!(database = %settings.mongo.database, "connected to MongoDB");
-
-        let sink = Arc::new(BufferedSink::new(
-            MongoSink::new(store, "vacancies"),
-            settings.buffer.pending_path(),
-            settings.buffer.dead_letter_path(),
-        ));
-        let _retry_loop = Arc::clone(&sink).spawn_retry_loop();
-
-        if let Some(source_settings) = settings.sources.get("trudvsem") {
-            let config = TrudvsemSourceConfig {
-                text: source_settings.params.get("text").cloned(),
-                request_timeout: source_settings
-                    .params
-                    .get("timeout_secs")
-                    .map(|s| {
-                        s.parse::<u32>()
-                            .map(|n| std::time::Duration::from_secs(n.into()))
-                    })
-                    .transpose()?
-                    .unwrap_or_else(|| TrudvsemSourceConfig::default().request_timeout),
-                region: source_settings.params.get("region").cloned(),
-                limit: source_settings
-                    .params
-                    .get("limit")
-                    .map(|v| v.parse())
-                    .transpose()?
-                    .unwrap_or(100),
-                rate_limit_per_sec: source_settings.rate_limit_per_sec,
-            };
-            let source = TrudvsemSource::new(config)?;
-            match run_source_to_completion(source, sink.as_ref()).await {
-                Ok(stored) => info!(source = "trudvsem", stored, "Работа России fetch complete"),
-                Err(err) => error!(source = "trudvsem", error = ?err, "Работа России fetch failed"),
-            }
+    anyhow::ensure!(!settings.sources.is_empty(), "no sources configured");
+    let store = MongoStore::connect(&settings.mongo).await?;
+    let sink = Arc::new(BufferedSink::new(
+        MongoSink::new(store.clone(), "vacancies"),
+        settings.buffer.pending_path(),
+        settings.buffer.dead_letter_path(),
+    ));
+    let (shutdown, stop) = watch::channel(false);
+    let mut tasks = Vec::new();
+    let mut jobs = Vec::new();
+    for (name, config) in settings.sources {
+        sources::build(&name, &config).with_context(|| format!("invalid source {name}"))?;
+        let cron = config.schedule_cron.clone();
+        let task = Arc::new(Task {
+            name: name.clone(),
+            factory: Box::new(move || sources::build(&name, &config)),
+            slot: Semaphore::new(1),
+        });
+        if !once {
+            jobs.push(task.job(&cron, sink.clone(), stop.clone())?);
+            info!(source = %task.name, %cron, timezone = "UTC", "configured schedule");
         }
-
-        if let Some(hh_settings) = settings.sources.get("hh") {
-            let config = HhSourceConfig {
-                text: hh_settings.params.get("text").cloned(),
-                area: hh_settings.params.get("area").cloned(),
-                professional_role: hh_settings.params.get("professional_role").cloned(),
-                rate_limit_per_sec: hh_settings.rate_limit_per_sec,
-                ..HhSourceConfig::default()
-            };
-            match HhSource::new(config) {
-                Ok(source) => match run_source_to_completion(source, sink.as_ref()).await {
-                    Ok(stored) => info!(stored, "hh.ru fetch complete"),
-                    Err(err) => error!(error = ?err, "hh.ru fetch failed"),
-                },
-                Err(err) => error!(error = ?err, "failed to build hh.ru source"),
-            }
-        }
-
-        if let Some(source_settings) = settings.sources.get("habr") {
-            let result = async {
-                let config = HabrSourceConfig {
-                    text: source_settings.params.get("text").cloned(),
-                    max_pages: source_settings
-                        .params
-                        .get("max_pages")
-                        .map(|value| value.parse())
-                        .transpose()
-                        .context("habr max_pages must be a positive integer")?,
-                    rate_limit_per_sec: source_settings.rate_limit_per_sec,
-                };
-                let source = HabrSource::new(config)?;
-                run_source_to_completion(source, sink.as_ref()).await
-            }
-            .await;
-            match result {
-                Ok(stored) => info!(source = "habr", stored, "Habr Career fetch complete"),
-                Err(err) => error!(source = "habr", error = ?err, "Habr Career fetch failed"),
-            }
-        }
-
-        wait_for_shutdown().await;
-        info!("shutdown signal received, exiting");
-
-        Ok::<_, anyhow::Error>(())
+        tasks.push(task);
     }
-    .instrument(span)
-    .await
+    store.ping().await?;
+    info!(database = %settings.mongo.database, "connected to MongoDB");
+    let mut retry_stop = stop.clone();
+    let worker = sink.clone();
+    let retry = tokio::spawn(async move { worker.retry_until(retry_stop.changed()).await });
+    let result = if once {
+        run_once(tasks, sink, &shutdown, stop).await
+    } else {
+        run_scheduled(tasks, jobs, &shutdown).await
+    };
+    shutdown.send_replace(true);
+    retry.await?;
+    info!("scheduler stopped");
+    result
 }
 
-/// Runs a `Source` until it reports no more pages, storing everything via
-/// `sink`. A one-shot driver for now; Stage 5's cron scheduler will call this
-/// per source on its own schedule instead of only once at startup.
-async fn run_source_to_completion(
-    mut source: impl scraper_core::Source,
-    sink: &impl Sink,
-) -> anyhow::Result<usize> {
-    let mut total = 0usize;
-    loop {
-        let batch = source.fetch_next().await?;
-        if batch.is_empty() {
-            break;
-        }
-        for vacancy in batch {
-            sink.store(vacancy).await?;
-            total += 1;
+async fn run_once(
+    tasks: Vec<Arc<Task>>,
+    sink: Arc<dyn Sink>,
+    shutdown: &watch::Sender<bool>,
+    stop: watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    let mut runs = JoinSet::new();
+    for task in tasks {
+        let (sink, stop) = (sink.clone(), stop.clone());
+        runs.spawn(async move { task.run(sink.as_ref(), stop).await });
+    }
+    let mut failed = false;
+    let signal = wait_for_shutdown();
+    tokio::pin!(signal);
+    while !runs.is_empty() {
+        tokio::select! {
+            _ = &mut signal, if !*stop.borrow() => { shutdown.send_replace(true); failed = true; }
+            result = runs.join_next() => {
+                if !matches!(result, Some(Ok(Ok(())))) { failed = true; }
+            }
         }
     }
-    Ok(total)
+    anyhow::ensure!(
+        !failed,
+        "one or more collections failed or were interrupted"
+    );
+    Ok(())
+}
+
+async fn run_scheduled(
+    tasks: Vec<Arc<Task>>,
+    jobs: Vec<Job>,
+    shutdown: &watch::Sender<bool>,
+) -> anyhow::Result<()> {
+    let mut scheduler = JobScheduler::new().await?;
+    for job in jobs {
+        scheduler.add(job).await?;
+    }
+    scheduler.start().await?;
+    let mut heartbeat = interval(Duration::from_secs(60));
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let signal = wait_for_shutdown();
+    tokio::pin!(signal);
+    loop {
+        tokio::select! {
+            _ = &mut signal => break,
+            _ = heartbeat.tick() => {
+                let running = tasks.iter().filter(|task| task.slot.available_permits() == 0).count();
+                info!(sources = tasks.len(), running, "scheduler heartbeat");
+            }
+        }
+    }
+    shutdown.send_replace(true);
+    let result = scheduler.shutdown().await;
+    for task in tasks {
+        let _guard = task.slot.acquire().await?;
+    }
+    result?;
+    Ok(())
 }
 
 async fn wait_for_shutdown() {
@@ -151,3 +225,6 @@ async fn wait_for_shutdown() {
         let _ = tokio::signal::ctrl_c().await;
     }
 }
+
+#[cfg(test)]
+mod tests;
