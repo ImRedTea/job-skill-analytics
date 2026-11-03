@@ -17,6 +17,8 @@ use tokio_cron_scheduler::{Job, JobScheduler};
 use tracing::{error, info, info_span, warn, Instrument};
 use uuid::Uuid;
 
+const COLLECTION: &str = "vacancies";
+
 type Factory = dyn Fn() -> anyhow::Result<Box<dyn Source>> + Send + Sync;
 
 struct Task {
@@ -108,7 +110,7 @@ async fn main() -> anyhow::Result<()> {
     anyhow::ensure!(!settings.sources.is_empty(), "no sources configured");
     let store = MongoStore::connect(&settings.mongo).await?;
     let sink = Arc::new(BufferedSink::new(
-        MongoSink::new(store.clone(), "vacancies"),
+        MongoSink::new(store.clone(), COLLECTION),
         settings.buffer.pending_path(),
         settings.buffer.dead_letter_path(),
     ));
@@ -131,6 +133,9 @@ async fn main() -> anyhow::Result<()> {
     }
     store.ping().await?;
     info!(database = %settings.mongo.database, "connected to MongoDB");
+    if let Err(err) = store.ensure_key_index(COLLECTION).await {
+        warn!(error = ?err, "continuing without a unique vacancy index");
+    }
     let mut retry_stop = stop.clone();
     let worker = sink.clone();
     let retry = tokio::spawn(async move { worker.retry_until(retry_stop.changed()).await });
