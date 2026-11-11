@@ -6,13 +6,31 @@ use source_habr::{HabrSource, HabrSourceConfig};
 use source_hh::{HhSource, HhSourceConfig};
 use source_trudvsem::{TrudvsemSource, TrudvsemSourceConfig};
 
-use crate::settings::SourceSettings;
+use crate::{
+    queries::{self, QuerySet},
+    settings::SourceSettings,
+};
 
 /// Each run starts with a fresh pagination cursor and deduplication state.
 pub fn build(name: &str, settings: &SourceSettings) -> anyhow::Result<Box<dyn Source>> {
+    let Some(list) = settings.params.get("queries") else {
+        return build_query(name, settings, settings.params.get("text").cloned());
+    };
+    let sources = queries::parse(list)?
+        .into_iter()
+        .map(|text| build_query(name, settings, Some(text)))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let pause = Duration::try_from_secs_f64(1.0 / settings.rate_limit_per_sec).unwrap_or_default();
+    Ok(Box::new(QuerySet::new(sources, pause)?))
+}
+
+fn build_query(
+    name: &str,
+    settings: &SourceSettings,
+    text: Option<String>,
+) -> anyhow::Result<Box<dyn Source>> {
     let params = &settings.params;
     let rate_limit_per_sec = settings.rate_limit_per_sec;
-    let text = params.get("text").cloned();
     match name {
         "trudvsem" => {
             let defaults = TrudvsemSourceConfig::default();

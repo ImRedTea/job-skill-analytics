@@ -1,4 +1,5 @@
 mod logging;
+mod queries;
 mod settings;
 mod sources;
 
