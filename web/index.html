@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Рынок IT-навыков — MVP</title>
+<script src="/static/vendor/cytoscape.min.js"></script>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #fff; --ink: #1d2430; --muted: #687385; --line: #e3e6eb;
+    --accent: #2f6fde; --accent-soft: #e8f0fd; --ok: #1f8a5b; --ok-soft: #e4f4ec; --warn: #b4561b; --warn-soft: #fbeee4;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--ink); background: var(--bg); }
+  header { background: var(--card); border-bottom: 1px solid var(--line); padding: 14px 24px; display: flex; align-items: baseline; gap: 24px; flex-wrap: wrap; }
+  header h1 { font-size: 18px; margin: 0; }
+  #stats { color: var(--muted); font-size: 13px; }
+  nav { display: flex; gap: 4px; padding: 12px 24px 0; }
+  nav button { border: 0; background: none; padding: 8px 14px; border-radius: 8px 8px 0 0; font: inherit; color: var(--muted); cursor: pointer; }
+  nav button.active { background: var(--card); color: var(--ink); font-weight: 600; box-shadow: 0 -1px 0 var(--line) inset; }
+  main { padding: 0 24px 32px; }
+  section { display: none; background: var(--card); border: 1px solid var(--line); border-radius: 0 10px 10px 10px; padding: 20px; }
+  section.active { display: block; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 14px; }
+  input[type=text], select, textarea { font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+  textarea { width: 100%; min-height: 90px; resize: vertical; }
+  button.primary { font: inherit; background: var(--accent); color: #fff; border: 0; border-radius: 8px; padding: 8px 16px; cursor: pointer; }
+  button.primary:disabled { opacity: .5; cursor: default; }
+  .hint { color: var(--muted); font-size: 13px; }
+  #graph { height: 560px; border: 1px solid var(--line); border-radius: 10px; }
+  .graph-wrap { display: grid; grid-template-columns: 1fr 280px; gap: 16px; }
+  #node-info { font-size: 14px; }
+  #node-info h3 { margin: 0 0 6px; font-size: 16px; }
+  table.heat { border-collapse: collapse; font-size: 13px; }
+  table.heat th, table.heat td { padding: 6px 10px; text-align: right; border-bottom: 1px solid #fff; }
+  table.heat th:first-child, table.heat td:first-child { text-align: left; }
+  table.heat thead th { color: var(--muted); font-weight: 600; border-bottom: 1px solid var(--line); }
+  table.heat td.empty { color: #b9c0cb; }
+  .chip { display: inline-block; padding: 2px 8px; border-radius: 12px; font-size: 12px; margin: 2px 4px 2px 0; }
+  .chip.ok { background: var(--ok-soft); color: var(--ok); }
+  .chip.miss { background: var(--warn-soft); color: var(--warn); }
+  .chip.plain { background: var(--accent-soft); color: var(--accent); }
+  .vac { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; }
+  .vac-head { display: flex; justify-content: space-between; gap: 12px; }
+  .vac-title { font-weight: 600; }
+  .vac-title a { color: inherit; }
+  .score { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 13px; white-space: nowrap; }
+  .meta { color: var(--muted); font-size: 13px; margin: 2px 0 6px; }
+  .cols { display: grid; grid-template-columns: 1fr 320px; gap: 20px; }
+  .error { color: #b42318; }
+  @media (max-width: 900px) { .graph-wrap, .cols { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Рынок IT-навыков</h1>
+  <span id="stats">загрузка…</span>
+</header>
+<nav>
+  <button data-tab="tab-graph" class="active">Граф навыков</button>
+  <button data-tab="tab-salary">Зарплаты</button>
+  <button data-tab="tab-match">Подбор вакансий</button>
+</nav>
+<main>
+  <section id="tab-graph" class="active">
+    <div class="row">
+      <input id="skill-input" type="text" list="skill-list" value="Python" placeholder="Навык, например Kafka">
+      <datalist id="skill-list"></datalist>
+      <button class="primary" id="graph-btn">Показать</button>
+      <span class="hint">Рёбра — навыки, которые чаще всего требуют вместе с выбранным (толщина ~ доля вакансий). Клик по узлу — перейти к нему.</span>
+    </div>
+    <div class="graph-wrap">
+      <div id="graph"></div>
+      <div id="node-info" class="hint">Наведите на узел, чтобы увидеть детали.</div>
+    </div>
+  </section>
+
+  <section id="tab-salary">
+    <p class="hint">Медиана зарплаты «на руки», ₽/мес, по вакансиям 2022 года с указанной вилкой. Пустая клетка — меньше 5 вакансий.</p>
+    <div id="heat"></div>
+  </section>
+
+  <section id="tab-match">
+    <div class="cols">
+      <div>
+        <label class="hint" for="match-text">Навыки через запятую или текст резюме</label>
+        <textarea id="match-text">Python, Django, PostgreSQL, Docker, Git</textarea>
+        <div class="row" style="margin-top:10px">
+          <select id="match-grade">
+            <option value="">любой грейд</option>
+            <option value="junior">junior</option><option value="middle">middle</option>
+            <option value="senior">senior</option><option value="lead">lead</option>
+          </select>
+          <select id="match-format">
+            <option value="">любой формат</option>
+            <option value="remote">удалённо</option><option value="hybrid">гибрид</option><option value="office">офис</option>
+          </select>
+          <button class="primary" id="match-btn">Подобрать</button>
+          <span class="hint">или CV:</span>
+          <input type="file" id="cv-file" accept=".pdf,.txt">
+        </div>
+        <div id="match-results"></div>
+      </div>
+      <aside>
+        <div id="match-skills"></div>
+        <div id="match-suggest"></div>
+      </aside>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const rub = (v) => v == null ? "—" : Math.round(v / 1000).toLocaleString("ru-RU") + " тыс. ₽";
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+async function api(url, opts) {
+  const r = await fetch(url, opts);
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body.detail || r.statusText);
+  return body;
+}
+
+// --- вкладки
+document.querySelectorAll("nav button").forEach((b) => b.onclick = () => {
+  document.querySelectorAll("nav button, section").forEach((e) => e.classList.remove("active"));
+  b.classList.add("active");
+  $("#" + b.dataset.tab).classList.add("active");
+  if (b.dataset.tab === "tab-graph" && cy) cy.resize();
+  if (b.dataset.tab === "tab-salary" && !$("#heat").dataset.loaded) loadHeat();
+});
+
+// --- шапка
+api("/api/stats").then((s) => {
+  $("#stats").textContent = `${s.vacancies.toLocaleString("ru-RU")} IT-вакансий · ${s.with_salary.toLocaleString("ru-RU")} с зарплатой · ${s.skills} навыков · ${s.rules} правил · NER F1 ${s.ner.f1}`;
+});
+api("/api/skills?limit=200").then((list) => {
+  $("#skill-list").innerHTML = list.map((s) => `<option value="${esc(s.name)}">`).join("");
+});
+
+// --- граф
+let cy = null;
+async function loadGraph(name) {
+  $("#skill-input").value = name;
+  let data;
+  try { data = await api(`/api/skills/${encodeURIComponent(name)}/graph?limit=18`); }
+  catch (e) { $("#node-info").innerHTML = `<span class="error">${esc(e.message)}</span>`; return; }
+  const maxCount = Math.max(...data.nodes.map((n) => n.count));
+  const elements = [
+    ...data.nodes.map((n) => ({ data: { id: String(n.id), label: n.name, count: n.count, salary: n.median_salary, center: n.center,
+      size: 26 + 44 * Math.sqrt(n.count / maxCount) } })),
+    ...data.edges.map((e, i) => ({ data: { id: "e" + i, source: String(e.source), target: String(e.target),
+      w: 1 + 9 * e.confidence, lift: e.lift, conf: e.confidence, n: e.n, primary: e.source === data.nodes[0].id } })),
+  ];
+  if (cy) cy.destroy();
+  cy = cytoscape({
+    container: $("#graph"), elements,
+    style: [
+      { selector: "node", style: { "background-color": "#9db8ec", label: "data(label)", width: "data(size)", height: "data(size)",
+        "font-size": 12, color: "#1d2430", "text-valign": "bottom", "text-margin-y": 4, "border-width": 1, "border-color": "#fff" } },
+      { selector: "node[?center]", style: { "background-color": "#2f6fde", "font-weight": 700, "font-size": 14 } },
+      { selector: "edge", style: { width: "data(w)", "line-color": "#c9d6ee", "curve-style": "bezier", opacity: 0.85 } },
+      { selector: "edge[!primary]", style: { "line-color": "#e6e9ef", width: 1 } },
+    ],
+    layout: { name: "concentric", concentric: (n) => n.data("center") ? 2 : 1, levelWidth: () => 1, minNodeSpacing: 18, animate: false },
+  });
+  const centerNode = data.nodes[0];
+  const showInfo = (n) => {
+    const edge = cy.edges(`[source = "${centerNode.id}"][target = "${n.id()}"]`)[0];
+    $("#node-info").innerHTML = `<h3>${esc(n.data("label"))}</h3>
+      <div>Вакансий: <b>${n.data("count").toLocaleString("ru-RU")}</b></div>
+      <div>Медиана зарплаты: <b>${rub(n.data("salary"))}</b></div>` +
+      (edge ? `<div style="margin-top:8px">Вместе с ${esc(centerNode.name)}: в <b>${Math.round(edge.data("conf") * 100)}%</b> вакансий
+        (${edge.data("n")} шт.), lift ${edge.data("lift")}</div>` : "");
+  };
+  cy.on("mouseover", "node", (e) => showInfo(e.target));
+  cy.on("tap", "node", (e) => { if (!e.target.data("center")) loadGraph(e.target.data("label")); });
+  showInfo(cy.getElementById(String(centerNode.id)));
+}
+$("#graph-btn").onclick = () => loadGraph($("#skill-input").value.trim());
+$("#skill-input").addEventListener("keydown", (e) => { if (e.key === "Enter") loadGraph(e.target.value.trim()); });
+loadGraph("Python");
+
+// --- тепловая карта
+async function loadHeat() {
+  const data = await api("/api/salaries?top=30");
+  const values = data.rows.flatMap((r) => r.cells.filter(Boolean).map((c) => c.median));
+  const lo = Math.min(...values), hi = Math.max(...values);
+  const color = (v) => {
+    const t = Math.sqrt((v - lo) / (hi - lo || 1));
+    return `rgba(47,111,222,${0.08 + 0.72 * t})`;
+  };
+  const titles = { intern: "Стажёр", junior: "Junior", middle: "Middle", senior: "Senior", lead: "Lead", all: "Все" };
+  $("#heat").innerHTML = `<table class="heat"><thead><tr><th>Навык</th>${data.grades.map((g) => `<th>${titles[g]}</th>`).join("")}</tr></thead><tbody>` +
+    data.rows.map((r) => `<tr><td>${esc(r.skill)}</td>` + r.cells.map((c) => c
+      ? `<td style="background:${color(c.median)};color:${(c.median - lo) / (hi - lo) > 0.45 ? "#fff" : "inherit"}"
+           title="n=${c.n}, P25–P75: ${rub(c.p25)} – ${rub(c.p75)}">${Math.round(c.median / 1000)}</td>`
+      : `<td class="empty">·</td>`).join("") + "</tr>").join("") + "</tbody></table>" +
+    `<p class="hint">Числа — тыс. ₽. Наведите на клетку, чтобы увидеть число вакансий и межквартильный размах.</p>`;
+  $("#heat").dataset.loaded = "1";
+}
+
+// --- подбор
+function renderMatch(res) {
+  $("#match-skills").innerHTML = `<h3 style="margin:0 0 6px;font-size:15px">Распознанные навыки</h3>` +
+    res.recognized.map((s) => `<span class="chip plain">${esc(s)}</span>`).join("") +
+    (res.unknown.length ? `<p class="hint">Не распознано: ${res.unknown.map(esc).join(", ")}</p>` : "");
+  $("#match-suggest").innerHTML = res.suggestions.length ? `<h3 style="margin:18px 0 6px;font-size:15px">Что изучить дальше</h3>` +
+    res.suggestions.map((s) => `<div style="margin-bottom:8px"><b>${esc(s.skill)}</b>
+      <div class="hint">в ${Math.round(s.confidence * 100)}% вакансий с ${s.because.map(esc).join(" + ")} (lift ${s.lift})</div></div>`).join("") : "";
+  $("#match-results").innerHTML = res.results.map((v) => `<div class="vac">
+      <div class="vac-head"><div class="vac-title">${v.url ? `<a href="${esc(v.url)}" target="_blank" rel="noopener">${esc(v.title)}</a>` : esc(v.title)}</div>
+      <div class="score">совпадение ${v.score.toFixed(2)}</div></div>
+      <div class="meta">${esc(v.company || "")} · ${esc(v.city || "")} · ${esc(v.grade || "грейд не указан")} · ${esc(v.work_format)} · ${rub(v.salary_rub_mid)}</div>
+      ${v.matched.map((s) => `<span class="chip ok">✓ ${esc(s)}</span>`).join("")}
+      ${v.missing.map((s) => `<span class="chip miss">+ ${esc(s)}</span>`).join("")}
+    </div>`).join("") || `<p class="hint">Ничего не найдено.</p>`;
+}
+async function runMatch(fn) {
+  $("#match-btn").disabled = true;
+  try { renderMatch(await fn()); }
+  catch (e) { $("#match-results").innerHTML = `<p class="error">${esc(e.message)}</p>`; }
+  finally { $("#match-btn").disabled = false; }
+}
+$("#match-btn").onclick = () => runMatch(() => {
+  const text = $("#match-text").value;
+  const looksLikeList = text.length < 300 && !text.includes("\n");
+  return api("/api/recommend", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ skills: looksLikeList ? text.split(/[,;]/).map((s) => s.trim()).filter(Boolean) : [],
+      text: looksLikeList ? "" : text, grade: $("#match-grade").value || null, work_format: $("#match-format").value || null }) });
+});
+$("#cv-file").onchange = (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const form = new FormData();
+  form.append("file", file);
+  form.append("grade", $("#match-grade").value);
+  form.append("work_format", $("#match-format").value);
+  runMatch(() => api("/api/recommend/cv", { method: "POST", body: form }));
+};
+</script>
+</body>
+</html>
