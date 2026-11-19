@@ -162,3 +162,16 @@ fn queries_override_text_and_must_not_be_blank() {
     config.params.insert("queries".into(), " ; ".into());
     assert!(sources::build("trudvsem", &config).is_err());
 }
+
+#[test]
+fn parses_run_mode() {
+    let parse = |args: &[&str]| {
+        let args: Vec<_> = args.iter().map(|arg| arg.to_string()).collect();
+        Mode::parse(&args)
+    };
+    assert_eq!(parse(&[]).unwrap(), Mode::Scheduled);
+    assert_eq!(parse(&["--once"]).unwrap(), Mode::Once);
+    assert_eq!(parse(&["--check"]).unwrap(), Mode::Check);
+    assert!(parse(&["--once", "--check"]).is_err());
+    assert!(parse(&["--unknown"]).is_err());
+}

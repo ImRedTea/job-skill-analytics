@@ -20,6 +20,24 @@ use uuid::Uuid;
 
 const COLLECTION: &str = "vacancies";
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Mode {
+    Scheduled,
+    Once,
+    Check,
+}
+
+impl Mode {
+    fn parse(args: &[String]) -> anyhow::Result<Self> {
+        match args {
+            [] => Ok(Self::Scheduled),
+            [arg] if arg == "--once" => Ok(Self::Once),
+            [arg] if arg == "--check" => Ok(Self::Check),
+            _ => anyhow::bail!("usage: scheduler [--once | --check]"),
+        }
+    }
+}
+
 type Factory = dyn Fn() -> anyhow::Result<Box<dyn Source>> + Send + Sync;
 
 struct Task {
@@ -104,8 +122,7 @@ impl Task {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let once = args == ["--once"];
-    anyhow::ensure!(args.is_empty() || once, "usage: scheduler [--once]");
+    let mode = Mode::parse(&args)?;
     let settings = Settings::load()?;
     let _log_guard = logging::init(&settings.log)?;
     anyhow::ensure!(!settings.sources.is_empty(), "no sources configured");
@@ -126,11 +143,15 @@ async fn main() -> anyhow::Result<()> {
             factory: Box::new(move || sources::build(&name, &config)),
             slot: Semaphore::new(1),
         });
-        if !once {
+        if mode != Mode::Once {
             jobs.push(task.job(&cron, sink.clone(), stop.clone())?);
             info!(source = %task.name, %cron, timezone = "UTC", "configured schedule");
         }
         tasks.push(task);
+    }
+    if mode == Mode::Check {
+        info!(sources = tasks.len(), "configuration is valid");
+        return Ok(());
     }
     store.ping().await?;
     info!(database = %settings.mongo.database, "connected to MongoDB");
@@ -140,7 +161,7 @@ async fn main() -> anyhow::Result<()> {
     let mut retry_stop = stop.clone();
     let worker = sink.clone();
     let retry = tokio::spawn(async move { worker.retry_until(retry_stop.changed()).await });
-    let result = if once {
+    let result = if mode == Mode::Once {
         run_once(tasks, sink, &shutdown, stop).await
     } else {
         run_scheduled(tasks, jobs, &shutdown).await
