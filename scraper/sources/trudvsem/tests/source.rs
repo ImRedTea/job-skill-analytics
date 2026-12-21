@@ -106,8 +106,40 @@ async fn transient_errors_have_bounded_retries() {
     ));
 }
 
+#[tokio::test]
+async fn timeout_retries_the_same_page() {
+    use std::time::Duration;
+    let server = MockServer::start().await;
+    Mock::given(query_param("offset", "0"))
+        .respond_with(ResponseTemplate::new(403).set_delay(Duration::from_secs(2)))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(query_param("offset", "0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status":200, "meta":{"total":0}, "results":{"vacancies":[]}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let cfg = TrudvsemSourceConfig {
+        request_timeout: Duration::from_millis(250),
+        ..config()
+    };
+    let mut source = TrudvsemSource::with_base_url(cfg, server.uri()).unwrap();
+    assert!(source.fetch_next().await.unwrap().is_empty());
+}
+
 #[test]
 fn validates_config() {
+    assert_eq!(config().request_timeout, std::time::Duration::from_secs(90));
+    assert!(TrudvsemSource::new(TrudvsemSourceConfig {
+        request_timeout: std::time::Duration::ZERO,
+        ..config()
+    })
+    .is_err());
     for limit in [0, 101] {
         assert!(TrudvsemSource::new(TrudvsemSourceConfig { limit, ..config() }).is_err());
     }
@@ -124,21 +156,53 @@ fn validates_config() {
 #[ignore = "requires live API network access"]
 async fn live_api_smoke() {
     let mut source = TrudvsemSource::new(TrudvsemSourceConfig {
-        text: Some("Rust".into()),
+        text: Some("программист".into()),
         limit: 2,
         ..Default::default()
     })
     .unwrap();
     let mut ids = std::collections::HashSet::new();
-    for _ in 0..3 {
+    for batch_index in 0..3 {
+        let started = std::time::Instant::now();
         let batch = source.fetch_next().await.unwrap();
-        if batch.is_empty() {
-            return;
-        }
+        eprintln!(
+            "batch {batch_index}: {} vacancies in {:?}",
+            batch.len(),
+            started.elapsed()
+        );
+        assert!(!batch.is_empty(), "expected more unique vacancies");
         for vacancy in batch {
             assert_eq!(vacancy.source, "trudvsem");
             assert_eq!(vacancy.payload["id"], vacancy.external_id);
             assert!(ids.insert(vacancy.external_id), "pages must not overlap");
         }
     }
+}
+
+#[tokio::test]
+async fn overlapping_pages_skip_repeats_without_signalling_eof() {
+    let server = MockServer::start().await;
+    for (page, ids) in [["a", "b"], ["b", "a"], ["b", "c"], ["c", "c"]]
+        .iter()
+        .enumerate()
+    {
+        let vacancies = ids
+            .iter()
+            .map(|id| json!({"vacancy":{"id":id}}))
+            .collect::<Vec<_>>();
+        Mock::given(query_param("offset", page.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status":200, "meta":{"total":8}, "results":{"vacancies":vacancies}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let mut source = TrudvsemSource::with_base_url(config(), server.uri()).unwrap();
+    assert_eq!(source.fetch_next().await.unwrap().len(), 2);
+    let next = source.fetch_next().await.unwrap();
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].external_id, "c");
+    assert!(source.fetch_next().await.unwrap().is_empty());
+    assert!(source.fetch_next().await.unwrap().is_empty());
 }

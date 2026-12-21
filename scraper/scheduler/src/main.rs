@@ -36,6 +36,15 @@ async fn main() -> anyhow::Result<()> {
         if let Some(source_settings) = settings.sources.get("trudvsem") {
             let config = TrudvsemSourceConfig {
                 text: source_settings.params.get("text").cloned(),
+                request_timeout: source_settings
+                    .params
+                    .get("timeout_secs")
+                    .map(|s| {
+                        s.parse::<u32>()
+                            .map(|n| std::time::Duration::from_secs(n.into()))
+                    })
+                    .transpose()?
+                    .unwrap_or_else(|| TrudvsemSourceConfig::default().request_timeout),
                 region: source_settings.params.get("region").cloned(),
                 limit: source_settings
                     .params

@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -13,6 +13,7 @@ const MAX_RETRIES: u32 = 3;
 pub struct TrudvsemSourceConfig {
     pub text: Option<String>,
     pub region: Option<String>,
+    pub request_timeout: Duration,
     pub limit: u32,
     pub rate_limit_per_sec: f64,
 }
@@ -22,6 +23,7 @@ impl Default for TrudvsemSourceConfig {
         Self {
             text: None,
             region: None,
+            request_timeout: Duration::from_secs(90),
             limit: 100,
             rate_limit_per_sec: 1.0,
         }
@@ -34,6 +36,7 @@ pub struct TrudvsemSource {
     config: TrudvsemSourceConfig,
     page: u64,
     done: bool,
+    seen_ids: HashSet<String>,
     last_request: Option<Instant>,
 }
 
@@ -54,6 +57,10 @@ impl TrudvsemSource {
             config.rate_limit_per_sec.is_finite() && config.rate_limit_per_sec >= 0.001,
             "trudvsem rate_limit_per_sec must be finite and at least 0.001"
         );
+        anyhow::ensure!(
+            !config.request_timeout.is_zero(),
+            "trudvsem request_timeout must be positive"
+        );
         let mut url = reqwest::Url::parse(&base_url.into())?;
         if let Some(region) = &config.region {
             anyhow::ensure!(
@@ -69,12 +76,13 @@ impl TrudvsemSource {
         Ok(Self {
             client: reqwest::Client::builder()
                 .user_agent("job-skill-analytics-scraper/0.1")
-                .timeout(Duration::from_secs(30))
+                .timeout(config.request_timeout)
                 .build()?,
             url: url.into(),
             config,
             page: 0,
             done: false,
+            seen_ids: HashSet::new(),
             last_request: None,
         })
     }
@@ -87,7 +95,8 @@ impl TrudvsemSource {
                 )
                 .await;
             }
-            self.last_request = Some(Instant::now());
+            let started = Instant::now();
+            self.last_request = Some(started);
             let mut request = self.client.get(&self.url).query(&[
                 ("offset", self.page.to_string()),
                 ("limit", self.config.limit.to_string()),
@@ -95,12 +104,14 @@ impl TrudvsemSource {
             if let Some(text) = &self.config.text {
                 request = request.query(&[("text", text)]);
             }
+            let mut http_status = None;
             let result = async {
                 let response = request
                     .send()
                     .await
                     .map_err(|e| (SourceError::Transient(e.into()), None))?;
                 let status = response.status();
+                http_status = Some(status.as_u16());
                 let delay = response
                     .headers()
                     .get(reqwest::header::RETRY_AFTER)
@@ -147,11 +158,20 @@ impl TrudvsemSource {
                 Ok(body)
             }
             .await;
+            tracing::info!(
+                source = "trudvsem",
+                page = self.page,
+                attempt = attempt + 1,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                http_status,
+                success = result.is_ok(),
+                "vacancy request completed"
+            );
             match result {
                 Ok(body) => return Ok(body),
                 Err((SourceError::Transient(error), delay)) if attempt < MAX_RETRIES => {
                     let delay = delay.unwrap_or_else(|| Duration::from_secs(1 << attempt));
-                    tracing::warn!(source = "trudvsem", attempt, delay_secs = delay.as_secs(), error = %error, "retrying vacancy page");
+                    tracing::warn!(source = "trudvsem", page = self.page, attempt = attempt + 1, delay_secs = delay.as_secs(), error = %error, "retrying vacancy page");
                     tokio::time::sleep(delay).await;
                 }
                 Err((error, _)) => return Err(error),
@@ -172,39 +192,52 @@ impl Source for TrudvsemSource {
     }
 
     async fn fetch_next(&mut self) -> Result<Vec<RawVacancy>, SourceError> {
-        if self.done {
-            return Ok(vec![]);
-        }
-        let body = self.fetch_page().await?;
-        let invalid =
-            || SourceError::Permanent(anyhow::anyhow!("invalid trudvsem vacancy response"));
-        let total = number(&body["meta"]["total"]).ok_or_else(invalid)?;
-        let items = body["results"]["vacancies"]
-            .as_array()
-            .ok_or_else(invalid)?;
-        let vacancies = items
-            .iter()
-            .map(|item| {
-                let payload = item
-                    .get("vacancy")
-                    .filter(|v| v.is_object())
-                    .ok_or_else(invalid)?;
-                let external_id = payload["id"]
-                    .as_str()
-                    .filter(|id| !id.is_empty())
-                    .ok_or_else(invalid)?
-                    .to_owned();
-                Ok(RawVacancy {
-                    source: self.name().into(),
-                    external_id,
-                    fetched_at: Utc::now(),
-                    payload: payload.clone(),
+        while !self.done {
+            let body = self.fetch_page().await?;
+            let invalid =
+                || SourceError::Permanent(anyhow::anyhow!("invalid trudvsem vacancy response"));
+            let total = number(&body["meta"]["total"]).ok_or_else(invalid)?;
+            let items = body["results"]["vacancies"]
+                .as_array()
+                .ok_or_else(invalid)?;
+            let mut vacancies = items
+                .iter()
+                .map(|item| {
+                    let payload = item
+                        .get("vacancy")
+                        .filter(|v| v.is_object())
+                        .ok_or_else(invalid)?;
+                    let external_id = payload["id"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .ok_or_else(invalid)?
+                        .to_owned();
+                    Ok(RawVacancy {
+                        source: self.name().into(),
+                        external_id,
+                        fetched_at: Utc::now(),
+                        payload: payload.clone(),
+                    })
                 })
-            })
-            .collect::<Result<Vec<_>, SourceError>>()?;
-        // offset is a zero-based PAGE number, not a count of records.
-        self.page += 1;
-        self.done = items.is_empty() || self.page * u64::from(self.config.limit) >= total;
-        Ok(vacancies)
+                .collect::<Result<Vec<_>, SourceError>>()?;
+            // offset is a zero-based PAGE number, not a count of records.
+            self.page += 1;
+            self.done = items.is_empty() || self.page * u64::from(self.config.limit) >= total;
+            // Validate the entire page before committing any IDs. An empty batch
+            // signals EOF to the scheduler, so skip pages containing only repeats.
+            vacancies.retain(|v| self.seen_ids.insert(v.external_id.clone()));
+            if vacancies.len() < items.len() {
+                tracing::warn!(
+                    source = "trudvsem",
+                    page = self.page - 1,
+                    duplicates = items.len() - vacancies.len(),
+                    "skipped repeated vacancy IDs"
+                );
+            }
+            if !vacancies.is_empty() {
+                return Ok(vacancies);
+            }
+        }
+        Ok(Vec::new())
     }
 }
