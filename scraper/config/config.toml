@@ -1,0 +1,42 @@
+[mongo]
+uri = "mongodb://mongo.teared.ru:27017/?tls=true"
+database = "job_skill_analytics"
+# Real paths go in config.local.toml (gitignored) — this file is the committed template.
+tls_ca_file = "certs/ca.pem"
+tls_cert_key_file = "certs/client.pem"
+
+[log]
+dir = "logs"
+level = "info"
+
+[buffer]
+dir = "buffer"
+
+# HH.ru: deferred. Uncomment these sections to resume collection.
+# [sources.hh]
+# schedule_cron = "0 0 */6 * * *"
+# rate_limit_per_sec = 5.0
+#
+# [sources.hh.params]
+# text = "Rust"
+
+# Enable in config.local.toml for permitted use (see sources/habr/README.md).
+# [sources.habr]
+# schedule_cron = "0 30 */12 * * *"
+# rate_limit_per_sec = 0.5
+# [sources.habr.params]
+# mode = "html" # or "rss" for summaries without detail requests
+# text = "Rust"
+# max_pages = "2"
+
+[sources.trudvsem]
+# UTC, seconds first. Wait for 00:00 or 12:00 UTC, no fetch on startup.
+schedule_cron = "0 0 */12 * * *"
+# Conservative local setting, not an advertised API quota.
+rate_limit_per_sec = 1.0
+
+[sources.trudvsem.params]
+timeout_secs = "90"
+text = "Rust"
+limit = "100"
+# region = "7700000000000"
