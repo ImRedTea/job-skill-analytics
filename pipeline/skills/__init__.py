@@ -9,6 +9,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
+from .curated import CURATED_SKILLS
 from .dictionary import ALIASES, CASE_SENSITIVE_VARIANTS, canonical, clean, is_soft, searchable_in_text
 
 _SCHEMA = """
@@ -38,7 +39,9 @@ def _group_key(tag: str) -> str:
     return clean(alias) if alias else clean(tag)
 
 
-def build_dictionary(tag_lists: Iterable[list[str]], min_count: int = 15) -> tuple[dict[str, dict], dict[str, str]]:
+def build_dictionary(
+    tag_lists: Iterable[list[str]], min_count: int = 15, include_curated: bool = False
+) -> tuple[dict[str, dict], dict[str, str]]:
     """По тегам вакансий строит {каноническое имя: {...}} и {вариант: каноническое имя}."""
     counts: Counter[str] = Counter()
     spellings: dict[str, Counter[str]] = defaultdict(Counter)
@@ -64,9 +67,13 @@ def build_dictionary(tag_lists: Iterable[list[str]], min_count: int = 15) -> tup
         skills[name] = {"category": "soft" if is_soft(name) else "hard", "tag_count": count}
         for variant in variants[key] | {key}:
             alias_map[variant] = name
+    if include_curated:
+        for name in CURATED_SKILLS:
+            skills.setdefault(name, {"category": "hard", "tag_count": 0})
+            alias_map[clean(name)] = name
     for alias, name in ALIASES.items():
         if name in skills:
-            alias_map.setdefault(alias, name)
+            alias_map[alias] = name
     return skills, alias_map
 
 
@@ -139,7 +146,7 @@ def extract_all(database: str | Path, min_count: int = 15) -> SkillStats:
         rows = connection.execute("SELECT id, title, key_skills, description FROM vacancies").fetchall()
         tag_lists = {vid: json.loads(tags) for vid, _, tags, _ in rows}
 
-        skills, alias_map = build_dictionary(tag_lists.values(), min_count=min_count)
+        skills, alias_map = build_dictionary(tag_lists.values(), min_count=min_count, include_curated=True)
         hard = {name for name, info in skills.items() if info["category"] == "hard"}
         connection.executemany(
             "INSERT INTO skills (name, category, tag_count) VALUES (?, ?, ?)",
