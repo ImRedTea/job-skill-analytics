@@ -85,6 +85,13 @@ class Recommender:
                 "SELECT antecedent, consequent, confidence, lift FROM skill_rules"
             )
         ]
+        self.skill_salary = {
+            self.skill_name[sid]: median
+            for sid, median in connection.execute(
+                "SELECT skill_id, median FROM salary_stats WHERE grade = 'all'"
+            )
+            if sid in self.skill_name
+        }
 
     # --- разбор входа
     def resolve(self, names: list[str]) -> tuple[list[int], list[str]]:
@@ -111,11 +118,13 @@ class Recommender:
         skill_ids: list[int],
         grade: str | None = None,
         work_format: str | None = None,
+        city: str | None = None,
+        min_salary: int | None = None,
         top_k: int = 10,
     ) -> dict:
         user_hard = [sid for sid in skill_ids if sid in self.col_index]
         if not user_hard:
-            return {"results": [], "suggestions": []}
+            return {"results": [], "suggestions": [], "salary_estimate": None}
         vector = sparse.csr_matrix(
             (np.ones(len(user_hard)), ([0] * len(user_hard), [self.col_index[s] for s in user_hard])),
             shape=(1, len(self.columns)),
@@ -132,26 +141,44 @@ class Recommender:
         if work_format:
             scores += FORMAT_BONUS * np.array([v.work_format == work_format for v in self.vacancies])
 
+        city_norm = city.strip().lower() if city and city.strip() else None
         user_set = set(user_hard)
         results = []
+        matched_salaries: list[int] = []
         seen_titles = set()
         for i in np.argsort(-scores):
-            if len(results) >= top_k or scores[i] <= 0:
+            if scores[i] <= 0 or (len(results) >= top_k and len(matched_salaries) >= 50):
                 break
             vacancy = self.vacancies[i]
+            if city_norm and (vacancy.city or "").lower() != city_norm:
+                continue
+            if min_salary is not None and (vacancy.salary_rub_mid is None or vacancy.salary_rub_mid < min_salary):
+                continue
             key = (vacancy.title.lower(), vacancy.company)
             if key in seen_titles:  # одна и та же вакансия в разных городах
                 continue
             seen_titles.add(key)
-            matched = [s for s in vacancy.skills if s in user_set]
-            missing = sorted((s for s in vacancy.skills if s not in user_set), key=lambda s: -self.skill_count[s])
-            results.append({
-                **self.vacancy_json(vacancy),
-                "score": round(float(scores[i]), 3),
-                "matched": [self.skill_name[s] for s in matched],
-                "missing": [self.skill_name[s] for s in missing[:8]],
-            })
-        return {"results": results, "suggestions": self.suggest(user_set)}
+            if vacancy.salary_rub_mid is not None and len(matched_salaries) < 50:
+                matched_salaries.append(vacancy.salary_rub_mid)
+            if len(results) < top_k:
+                matched = [s for s in vacancy.skills if s in user_set]
+                missing = sorted((s for s in vacancy.skills if s not in user_set), key=lambda s: -self.skill_count[s])
+                results.append({
+                    **self.vacancy_json(vacancy),
+                    "score": round(float(scores[i]), 3),
+                    "matched": [self.skill_name[s] for s in matched],
+                    "missing": [self.skill_name[s] for s in missing[:8]],
+                })
+
+        salary_estimate = None
+        if matched_salaries:
+            salary_estimate = {
+                "n": len(matched_salaries),
+                "median": int(np.median(matched_salaries)),
+                "p25": int(np.percentile(matched_salaries, 25)),
+                "p75": int(np.percentile(matched_salaries, 75)),
+            }
+        return {"results": results, "suggestions": self.suggest(user_set), "salary_estimate": salary_estimate}
 
     def suggest(self, user_ids: set[int], limit: int = 8) -> list[dict]:
         """«С вашим стеком чаще всего просят ещё X» — по правилам A → B, где A ⊆ навыки пользователя."""
@@ -170,6 +197,7 @@ class Recommender:
                         "because": sorted(antecedent),
                         "confidence": round(confidence, 3),
                         "lift": round(lift, 2),
+                        "median_salary": self.skill_salary.get(skill),
                     }
         return sorted(best.values(), key=lambda r: (-r["confidence"], -r["lift"]))[:limit]
 

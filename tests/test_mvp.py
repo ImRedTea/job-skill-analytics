@@ -162,6 +162,34 @@ class EndToEndTest(unittest.TestCase):
         data = self.client.get("/api/salaries?top=3&min_n=1").json()
         self.assertEqual(data["grades"][-1], "all")
         self.assertTrue(all(row["cells"][-1]["n"] >= 1 for row in data["rows"]))
+        filtered = self.client.get("/api/salaries?q=Django&min_n=1&sort=salary").json()
+        self.assertEqual([r["skill"] for r in filtered["rows"]], ["Django"])
+
+    def test_overview_and_filters(self) -> None:
+        ov = self.client.get("/api/overview").json()
+        self.assertEqual(sum(g["count"] for g in ov["grades"]), 18)
+        self.assertEqual(ov["top_cities"][0]["key"], "Москва")
+        self.assertGreater(len(ov["top_skills"]), 0)
+
+        body = self.client.post(
+            "/api/recommend",
+            json={"skills": ["Python", "Django"], "city": "Москва", "min_salary": 200000, "top_k": 5},
+        ).json()
+        self.assertTrue(all(v["salary_rub_mid"] >= 200000 for v in body["results"]))
+        self.assertIsNotNone(body["salary_estimate"])
+        self.assertIn("median_salary", body["suggestions"][0])
+
+        if body["results"]:
+            vid = body["results"][0]["id"]
+            detail = self.client.get(f"/api/vacancies/{vid}").json()
+            self.assertIn("Нужен опыт", detail["description"])
+
+        empty_city = self.client.post(
+            "/api/recommend",
+            json={"skills": ["Python"], "city": "Атлантида"},
+        ).json()
+        self.assertEqual(empty_city["results"], [])
+        self.assertIsNone(empty_city["salary_estimate"])
 
 
 if __name__ == "__main__":
