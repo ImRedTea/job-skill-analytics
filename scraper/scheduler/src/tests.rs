@@ -144,3 +144,34 @@ fn habr_defaults_to_cards_and_keeps_rss_records_separate() {
     config.params.insert("mode".into(), "invalid".into());
     assert!(sources::build("habr", &config).is_err());
 }
+
+#[test]
+fn queries_override_text_and_must_not_be_blank() {
+    let mut config = settings::SourceSettings {
+        schedule_cron: "0 0 */12 * * *".into(),
+        rate_limit_per_sec: 1.0,
+        params: Default::default(),
+    };
+    config.params.insert("text".into(), "Rust".into());
+    config
+        .params
+        .insert("queries".into(), "Python; Java".into());
+    for name in ["trudvsem", "habr", "hh"] {
+        assert_eq!(sources::build(name, &config).unwrap().name(), name);
+    }
+    config.params.insert("queries".into(), " ; ".into());
+    assert!(sources::build("trudvsem", &config).is_err());
+}
+
+#[test]
+fn parses_run_mode() {
+    let parse = |args: &[&str]| {
+        let args: Vec<_> = args.iter().map(|arg| arg.to_string()).collect();
+        Mode::parse(&args)
+    };
+    assert_eq!(parse(&[]).unwrap(), Mode::Scheduled);
+    assert_eq!(parse(&["--once"]).unwrap(), Mode::Once);
+    assert_eq!(parse(&["--check"]).unwrap(), Mode::Check);
+    assert!(parse(&["--once", "--check"]).is_err());
+    assert!(parse(&["--unknown"]).is_err());
+}

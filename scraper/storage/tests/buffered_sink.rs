@@ -206,3 +206,83 @@ async fn stopping_retry_worker_finishes_current_drain() {
     assert!(!pending.exists());
     std::fs::remove_dir(dir).unwrap();
 }
+
+#[tokio::test]
+async fn damaged_records_do_not_block_or_swallow_valid_ones() {
+    let dir = scratch_dir("damaged");
+    let pending = dir.join("pending.jsonl");
+    let dead_letter = dir.join("dead.jsonl");
+    let healthy = Arc::new(AtomicBool::new(false));
+    let store = FlakyStore::new(healthy.clone());
+    let stored = store.stored.clone();
+    let sink = Arc::new(BufferedSink::new(store, &pending, &dead_letter));
+
+    let mut damaged = "{\"source\":\"hh\",\"external_id\":\"Ж".as_bytes().to_vec();
+    damaged.pop();
+    std::fs::write(&pending, &damaged).unwrap();
+    sink.store(test_vacancy("1")).await.unwrap();
+    sink.store(test_vacancy("2")).await.unwrap();
+
+    healthy.store(true, Ordering::SeqCst);
+    let worker = Arc::clone(&sink).spawn_retry_loop();
+    assert!(wait_until(|| !pending.exists(), Duration::from_secs(5)).await);
+    worker.abort();
+
+    let ids: Vec<_> = stored
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|v| v.external_id.clone())
+        .collect();
+    assert_eq!(ids, ["1", "2"]);
+    let log = std::fs::read_to_string(&dead_letter).unwrap();
+    assert_eq!(log.lines().count(), 1);
+    let record: serde_json::Value = serde_json::from_str(&log).unwrap();
+    assert!(record["unreadable_record"]
+        .as_str()
+        .unwrap()
+        .contains("external_id"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+struct LimitedStore(AtomicUsize);
+
+#[async_trait]
+impl ClassifyingStore for LimitedStore {
+    async fn store(&self, _: RawVacancy) -> Result<(), ClassifiedError> {
+        if self.0.load(Ordering::SeqCst) == 0 {
+            return Err(ClassifiedError::Transient(anyhow::anyhow!(
+                "simulated mongo outage"
+            )));
+        }
+        self.0.fetch_sub(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn interrupted_drain_keeps_only_unsent_records() {
+    let dir = scratch_dir("partial");
+    let pending = dir.join("pending.jsonl");
+    let lines: Vec<_> = ["1", "2", "3"]
+        .iter()
+        .map(|id| serde_json::to_string(&test_vacancy(id)).unwrap())
+        .collect();
+    std::fs::write(&pending, lines.join("\n") + "\n").unwrap();
+    let sink = Arc::new(BufferedSink::new(
+        LimitedStore(AtomicUsize::new(1)),
+        &pending,
+        dir.join("dead.jsonl"),
+    ));
+    let worker = sink.spawn_retry_loop();
+    let expected = lines[1..].join("\n") + "\n";
+    assert!(
+        wait_until(
+            || std::fs::read_to_string(&pending).is_ok_and(|text| text == expected),
+            Duration::from_secs(5)
+        )
+        .await
+    );
+    worker.abort();
+    std::fs::remove_dir_all(dir).unwrap();
+}
